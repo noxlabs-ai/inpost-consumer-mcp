@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { startLoginUi } from "../auth/login-ui.js";
+import { openBrowser } from "../auth/open-browser.js";
 import { InPostConsumerApiError } from "../auth/types.js";
 import type { InPostConsumerClient } from "../client/client.js";
 
@@ -37,46 +40,121 @@ const phoneNumbers = z
   .optional()
   .describe("Only include parcels for these phone numbers (e.g. +48123123123). Omit to use all signed-in numbers.");
 
+async function runBrowserLogin(server: McpServer, client: InPostConsumerClient) {
+  const session = await startLoginUi(client);
+  const elicitationId = randomUUID();
+  const caps = server.server.getClientCapabilities();
+  const supportsUrlElicit = Boolean(caps?.elicitation?.url);
+
+  let openedVia: "url_elicitation" | "system_browser" | "manual" = "manual";
+
+  try {
+    if (supportsUrlElicit) {
+      try {
+        const elicitResult = await server.server.elicitInput({
+          mode: "url",
+          message:
+            "Sign in to InPost Consumer MCP in your browser. Enter your phone number and SMS code there — do not paste the code into chat.",
+          url: session.url,
+          elicitationId,
+        });
+        if (elicitResult.action !== "accept") {
+          await session.close();
+          return {
+            loginResult: { status: "cancelled" as const },
+            openedVia: "url_elicitation" as const,
+            loginUrl: session.url,
+          };
+        }
+        openedVia = "url_elicitation";
+        const loginResult = await session.completed;
+        try {
+          await server.server.createElicitationCompletionNotifier(elicitationId)();
+        } catch {
+          /* client may have already closed the elicitation */
+        }
+        return { loginResult, openedVia, loginUrl: session.url };
+      } catch {
+        // Client advertised URL elicitation but rejected it (e.g. http localhost) — fall through.
+      }
+    }
+
+    const opened = await openBrowser(session.url);
+    openedVia = opened ? "system_browser" : "manual";
+    try {
+      await server.server.sendLoggingMessage({
+        level: "info",
+        data: `InPost login page: ${session.url}`,
+      });
+    } catch {
+      /* logging capability optional */
+    }
+    const loginResult = await session.completed;
+    return { loginResult, openedVia, loginUrl: session.url };
+  } finally {
+    await session.close().catch(() => undefined);
+  }
+}
+
 export function registerTools(server: McpServer, client: InPostConsumerClient): void {
   server.registerTool(
-    "inpost_consumer_login_send_sms",
+    "inpost_consumer_login",
     {
-      title: "Send login code",
+      title: "Sign in (browser)",
       description:
-        "Send a one-time login code by SMS to your phone. Next: inpost_consumer_login_confirm with the code from the message.",
+        "Ensure you are signed in. If a saved session exists, refreshes its token (no SMS). Only opens the browser phone+SMS page when there is no usable session. Set forceSms=true to add another phone or re-authenticate via SMS. Prefer this over pasting codes into chat.",
       inputSchema: {
-        phoneNumber: z.string().describe("Your phone number with country code, e.g. +48123456789"),
+        forceSms: z
+          .boolean()
+          .optional()
+          .describe(
+            "Skip token refresh and open the SMS browser UI (e.g. to add another phone number)",
+          ),
       },
     },
     async (args) => {
       try {
-        await client.sendSmsCode(args.phoneNumber);
-        return jsonResult({ sent: true, phoneNumber: args.phoneNumber });
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
-  );
+        if (!args.forceSms) {
+          const existing = client.listAccounts();
+          if (existing.length) {
+            const { accounts, refreshed, failed } = await client.tryRefreshSessions();
+            if (refreshed.length) {
+              return jsonResult({
+                loggedIn: true,
+                method: "refreshed",
+                message:
+                  "Already signed in — refreshed saved session(s). No SMS needed. Pass forceSms=true to add another phone or re-authenticate.",
+                accounts,
+                refreshed,
+                ...(failed.length ? { failed } : {}),
+              });
+            }
+            // Saved tokens exist but none refreshed — fall through to SMS.
+          }
+        }
 
-  server.registerTool(
-    "inpost_consumer_login_confirm",
-    {
-      title: "Confirm login code",
-      description:
-        "Enter the SMS code to sign in. Saves your session on this device so you can list parcels and open lockers.",
-      inputSchema: {
-        phoneNumber: z.string().describe("Same phone number used for the SMS"),
-        smsCode: z.string().describe("The code from the SMS"),
-      },
-    },
-    async (args) => {
-      try {
-        const account = await client.confirmSmsCode(args.phoneNumber, args.smsCode);
-        return jsonResult({
-          loggedIn: true,
-          phoneNumber: account.phoneNumber,
-          accounts: client.listAccounts(),
-        });
+        const { loginResult, openedVia, loginUrl } = await runBrowserLogin(server, client);
+        if (loginResult.status === "success") {
+          return jsonResult({
+            loggedIn: true,
+            method: "sms",
+            phoneNumber: loginResult.phoneNumber,
+            accounts: loginResult.accounts,
+            openedVia,
+            ...(openedVia === "manual" ? { loginUrl } : {}),
+          });
+        }
+        if (loginResult.status === "timeout") {
+          return errorResult(
+            new Error(
+              `Login timed out. Open this URL in your browser and try again: ${loginUrl}`,
+            ),
+          );
+        }
+        if (loginResult.status === "cancelled") {
+          return errorResult(new Error("Login was cancelled."));
+        }
+        return errorResult(new Error(loginResult.message));
       } catch (err) {
         return errorResult(err);
       }
@@ -108,7 +186,7 @@ export function registerTools(server: McpServer, client: InPostConsumerClient): 
     {
       title: "Show signed-in phones",
       description:
-        "List phone numbers currently signed in on this device, with when each session expires. Login codes refresh automatically when you use other tools.",
+        "List phone numbers currently signed in on this device, with when each session expires. Tokens refresh automatically when you use other tools.",
       inputSchema: {},
       annotations: { readOnlyHint: true },
     },
@@ -284,8 +362,7 @@ export function registerTools(server: McpServer, client: InPostConsumerClient): 
 }
 
 export const TOOL_NAMES = [
-  "inpost_consumer_login_send_sms",
-  "inpost_consumer_login_confirm",
+  "inpost_consumer_login",
   "inpost_consumer_logout",
   "inpost_consumer_login_sessions",
   "inpost_consumer_list_parcels",

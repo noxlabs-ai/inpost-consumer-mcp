@@ -37,13 +37,15 @@ InPost’s consumer mobile API powers “my parcels”, locker open, and returns
 
 Auth is SMS OTP → JWT + refresh token, stored in a local multi-account config file and refreshed automatically.
 
+**Sign-in:** call `inpost_consumer_login`. If a saved session exists, it refreshes tokens (no SMS). Otherwise it opens a localhost page for phone + SMS code. Secrets never go through the model. Pass `forceSms=true` to add another phone. If the MCP client supports URL elicitation, it will prompt you to open that page; otherwise the system browser is used.
+
 ---
 
 ## Features
 
 | Feature | Description |
 |--------|-------------|
-| **10 MCP tools** | Login (SMS), sessions, parcels, locker open/finish, track, returns |
+| **9 MCP tools** | Login (SMS), sessions, parcels, locker open/finish, track, returns |
 | **Multi-account** | Several phone numbers in one local config (v2 store) |
 | **Auto token refresh** | Proactive expiry check + one 401 retry (not exposed as a tool) |
 | **ShipX tracking** | Public tracking via ShipX, with status cross-check on parcel lists |
@@ -73,7 +75,7 @@ Add this server entry to your MCP host’s configuration:
 }
 ```
 
-Save the config, enable the **inpost-consumer** server if your client exposes a toggle, then sign in with `inpost_consumer_login_send_sms` + `inpost_consumer_login_confirm`.
+Save the config, enable the **inpost-consumer** server if your client exposes a toggle, then sign in with `inpost_consumer_login` (refreshes a saved session, or opens browser OTP if needed).
 
 No InPost developer keys. The server uses **stdio** transport only. Sessions are stored on disk (see [Configuration](#configuration)).
 
@@ -143,8 +145,7 @@ Auth uses the current mobile endpoints: `POST /v1/account` (send OTP) and `POST 
 
 | Tool | When to use |
 |------|-------------|
-| `inpost_consumer_login_send_sms` | Send login SMS code |
-| `inpost_consumer_login_confirm` | Confirm code and sign in |
+| `inpost_consumer_login` | Refresh saved session, or browser SMS if needed (`forceSms` to add a phone) |
 | `inpost_consumer_logout` | Sign out one or all phones |
 | `inpost_consumer_login_sessions` | Show signed-in phones / expiry |
 | `inpost_consumer_list_parcels` | List your parcels |
@@ -179,7 +180,9 @@ await client.confirmSmsCode("+48123456789", "123456");
 const parcels = await client.listParcels({ statuses: ["ready_to_pickup"] });
 ```
 
-Also exported: `createMcpServer`, `ConfigStore`, JWT helpers, status helpers, and `TOOL_NAMES`.
+Also exported: `createMcpServer`, `ConfigStore`, JWT helpers, status helpers, `startLoginUi`, `openBrowser`, and `TOOL_NAMES`.
+
+The library still exposes `sendSmsCode` / `confirmSmsCode` for programmatic use. The MCP server uses a localhost browser UI instead so OTP codes never enter the chat.
 
 ---
 
@@ -195,7 +198,7 @@ flowchart LR
 ```
 
 1. The MCP host starts `inpost-consumer-mcp` as a subprocess.
-2. Login tools exchange SMS OTP for tokens and write them to the local config file.
+2. `inpost_consumer_login` refreshes a saved session when possible; otherwise opens a localhost page for SMS OTP and writes tokens to the local config file.
 3. Parcel / locker / returns tools call the mobile API with auto-refreshed JWTs.
 4. Tracking uses ShipX; parcel lists can cross-check public status.
 
@@ -222,7 +225,7 @@ OpenAPI under `openapi/inpost-mobile.yml` describes the mobile endpoints used by
 src/
   cli.ts                 # MCP stdio entrypoint (bin)
   index.ts               # Library exports
-  auth/                  # Config store, JWT helpers, types
+  auth/                  # Config store, JWT helpers, login UI, types
   client/                # HTTP + InPostConsumerClient
   mcp/                   # Server, tools, env config
   generated/             # Types from OpenAPI

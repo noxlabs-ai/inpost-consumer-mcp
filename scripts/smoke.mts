@@ -103,10 +103,77 @@ async function main() {
     if (noShipx.length !== 2) throw new Error("crossCheckShipX=false should keep mobile statuses");
 
     const server = createMcpServer(client);
-    if (TOOL_NAMES.length !== 10) throw new Error(`expected 10 tools, got ${TOOL_NAMES.length}`);
+    if (TOOL_NAMES.length !== 9) throw new Error(`expected 9 tools, got ${TOOL_NAMES.length}`);
+    if (!TOOL_NAMES.includes("inpost_consumer_login")) throw new Error("missing login tool");
+    if ((TOOL_NAMES as readonly string[]).includes("inpost_consumer_login_send_sms")) {
+      throw new Error("legacy send_sms tool should be removed");
+    }
     if (!server.server) throw new Error("missing server");
 
-    console.log(`Smoke OK: config + jwt + listParcels (fetchCalls=${calls}) + ${TOOL_NAMES.length} tools`);
+    // Login UI: bind localhost, reject bad token, accept mocked SMS confirm
+    const { startLoginUi } = await import("../src/auth/login-ui.js");
+    let smsCalls = 0;
+    let confirmCalls = 0;
+    const loginClient = new InPostConsumerClient({
+      configStore: store,
+      fetch: async (input, init) => {
+        const url = String(input);
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        if (url.includes("/v1/account/verification")) {
+          confirmCalls += 1;
+          if (body.smsCode !== "999999") {
+            return new Response(JSON.stringify({ message: "bad code" }), { status: 400 });
+          }
+          return new Response(
+            JSON.stringify({ authToken: makeJwt(3600), refreshToken: "refresh2" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/v1/account") || url.includes("/v1/account?")) {
+          smsCalls += 1;
+          return new Response(JSON.stringify({}), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    const ui = await startLoginUi(loginClient, { ttlMs: 15_000 });
+    const denied = await fetch(`http://127.0.0.1:${ui.port}/login`);
+    if (denied.status !== 403) throw new Error("expected 403 without token");
+
+    const page = await fetch(ui.url);
+    if (!page.ok || !(await page.text()).includes("Sign in to Consumer MCP")) {
+      throw new Error("login page missing");
+    }
+
+    const sendRes = await fetch(`http://127.0.0.1:${ui.port}/api/send-sms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Login-Token": ui.token },
+      body: JSON.stringify({ phoneNumber: "+48222222222", token: ui.token }),
+    });
+    if (!sendRes.ok) throw new Error(`send-sms failed: ${await sendRes.text()}`);
+
+    const confirmRes = await fetch(`http://127.0.0.1:${ui.port}/api/confirm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Login-Token": ui.token },
+      body: JSON.stringify({ phoneNumber: "+48222222222", smsCode: "999999", token: ui.token }),
+    });
+    if (!confirmRes.ok) throw new Error(`confirm failed: ${await confirmRes.text()}`);
+
+    const loginResult = await ui.completed;
+    if (loginResult.status !== "success" || loginResult.phoneNumber !== "+48222222222") {
+      throw new Error(`login ui result: ${JSON.stringify(loginResult)}`);
+    }
+    if (smsCalls < 1 || confirmCalls < 1) throw new Error("expected SMS + confirm API calls");
+    await ui.close();
+
+    console.log(`Smoke OK: config + jwt + listParcels (fetchCalls=${calls}) + login-ui + ${TOOL_NAMES.length} tools`);
     for (const n of TOOL_NAMES) console.log(` - ${n}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });

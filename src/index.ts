@@ -14,6 +14,8 @@ export {
   statusMatchesFilter,
 } from "./client/status.js";
 export type * from "./client/types.js";
+export { startLoginUi, type LoginUiSession, type LoginUiResult } from "./auth/login-ui.js";
+export { openBrowser } from "./auth/open-browser.js";
 export { createMcpServer } from "./mcp/server.js";
 export { loadConsumerOptionsFromEnv } from "./mcp/config.js";
 export { TOOL_NAMES } from "./mcp/tools.js";

@@ -137,6 +137,36 @@ export class InPostConsumerClient {
     );
   }
 
+  /**
+   * Refresh each saved session independently. Does not throw when some fail —
+   * used by login to prefer token refresh over a new SMS OTP when possible.
+   */
+  async tryRefreshSessions(phoneFilter?: string[]): Promise<{
+    accounts: AccountInfo[];
+    refreshed: string[];
+    failed: { phoneNumber: string; message: string }[];
+  }> {
+    const accounts = this.selectAccounts(phoneFilter);
+    const refreshed: string[] = [];
+    const failed: { phoneNumber: string; message: string }[] = [];
+    for (const a of accounts) {
+      try {
+        await this.ensureFreshToken(a);
+        refreshed.push(a.phoneNumber);
+      } catch (err) {
+        failed.push({
+          phoneNumber: a.phoneNumber,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return {
+      accounts: this.listAccounts().filter((info) => refreshed.includes(info.phoneNumber)),
+      refreshed,
+      failed,
+    };
+  }
+
   selectAccounts(phoneFilter?: string[]): AccountTokens[] {
     const all = this.store.load().accounts;
     if (!phoneFilter?.length) return [...all];
@@ -158,7 +188,7 @@ export class InPostConsumerClient {
     crossCheckShipX?: boolean;
   }): Promise<ListedParcel[]> {
     const accounts = this.selectAccounts(opts?.phoneNumbers);
-    if (!accounts.length) throw new Error("No logged-in accounts. Use login tools first.");
+    if (!accounts.length) throw new Error("No logged-in accounts. Call inpost_consumer_login first.");
     const crossCheck = opts?.crossCheckShipX !== false;
     const out: ListedParcel[] = [];
     for (let account of accounts) {
@@ -225,7 +255,7 @@ export class InPostConsumerClient {
     if (!passed) throw new Error("shipmentNumber is required");
 
     let accounts = this.selectAccounts(phoneFilter);
-    if (!accounts.length) throw new Error("No logged-in accounts");
+    if (!accounts.length) throw new Error("No logged-in accounts. Call inpost_consumer_login first.");
 
     if (passed.length === 24 && accounts.length === 1) {
       const only = accounts[0]!;
@@ -359,7 +389,7 @@ export class InPostConsumerClient {
     statuses?: string[];
   }): Promise<Array<ReturnTicket & { recipientPhoneNumber: string }>> {
     const accounts = this.selectAccounts(opts?.phoneNumbers);
-    if (!accounts.length) throw new Error("No logged-in accounts");
+    if (!accounts.length) throw new Error("No logged-in accounts. Call inpost_consumer_login first.");
     const out: Array<ReturnTicket & { recipientPhoneNumber: string }> = [];
     for (const account of accounts) {
       const { data, account: fresh } = await this.authedRequest<ReturnTicketsResponse>(account, {

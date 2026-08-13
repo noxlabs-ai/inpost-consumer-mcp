@@ -262,7 +262,7 @@ export class InPostConsumerClient {
   // --- Compartment ---
 
   /**
-   * Validate + open compartment (same spoofed geo as inpost-cli).
+   * Validate + open compartment.
    * DANGEROUS: no real distance check — package theft risk if locker is wrong.
    */
   async openCompartment(opts: {

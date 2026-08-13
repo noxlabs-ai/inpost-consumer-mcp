@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { JwtClaims } from "./types.js";
 
-/** Decode JWT payload without verifying signature (matches inpost-cli behaviour). */
+/** Decode JWT payload without verifying signature. */
 export function decodeJwt(token: string): JwtClaims {
   const raw = token.replace(/^Bearer\s+/i, "");
   const parts = raw.split(".");

@@ -1,0 +1,17 @@
+# Source and dev-only files (dist is included via package.json "files")
+src/
+scripts/
+tsconfig.json
+tsup.config.ts
+*.tsbuildinfo
+
+# Local / tooling
+node_modules/
+.git/
+.github/
+.cursor/
+*.log
+.DS_Store
+.env
+.env.*
+coverage/

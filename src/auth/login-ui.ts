@@ -207,6 +207,21 @@ function loginPageHtml(token: string): string {
       display: grid; place-items: center;
       font-size: 1.6rem; margin: 0 auto;
     }
+    .powered {
+      margin: 22px 0 0;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      text-align: center;
+      font-size: .78rem;
+      color: var(--muted);
+    }
+    .powered a {
+      color: var(--text);
+      text-decoration: none;
+      font-weight: 650;
+      letter-spacing: .04em;
+    }
+    .powered a:hover { color: var(--accent); }
   </style>
 </head>
 <body>
@@ -236,6 +251,7 @@ function loginPageHtml(token: string): string {
       <h2>You’re signed in</h2>
       <p id="doneDetail">You can close this tab and return to your agent.</p>
     </div>
+    <p class="powered">Powered by <a href="https://noxlabsai.com/" target="_blank" rel="noopener noreferrer">NOXLABS</a></p>
   </main>
   <script>
     const token = ${JSON.stringify(token)};

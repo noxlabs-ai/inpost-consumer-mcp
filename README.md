@@ -10,6 +10,8 @@ Local [MCP](https://modelcontextprotocol.io/) (Model Context Protocol) server an
 
 Works with **Cursor**, **Claude Desktop**, **VS Code** (MCP-enabled clients), and any host that supports MCP over stdio.
 
+Powered by [NOXLABS](https://noxlabsai.com/).
+
 ---
 
 ## Table of contents
@@ -276,4 +278,4 @@ npm publish
 
 ## License
 
-[MIT](LICENSE) © inpost-consumer-mcp contributors
+[MIT](LICENSE) © [NOXLABS](https://noxlabsai.com/)

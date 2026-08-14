@@ -2,7 +2,7 @@
   "name": "inpost-consumer-mcp",
   "version": "0.1.2",
   "description": "InPost consumer (mobile) API client and local MCP server — parcels, returns, compartment open",
-  "author": "noxlabs-ai (https://github.com/noxlabs-ai)",
+  "author": "NOXLABS (https://noxlabsai.com/)",
   "homepage": "https://github.com/noxlabs-ai/inpost-consumer-mcp#readme",
   "repository": {
     "type": "git",

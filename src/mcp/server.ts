@@ -10,10 +10,16 @@ export function createMcpServer(
       ? clientOrOpts
       : new InPostConsumerClient(clientOrOpts);
 
-  const server = new McpServer({
-    name: "inpost-consumer-mcp",
-    version: "0.1.0",
-  });
+  const server = new McpServer(
+    {
+      name: "inpost-consumer-mcp",
+      version: "0.1.0",
+    },
+    {
+      instructions:
+        "InPost consumer MCP for parcels, locker open, returns, and tracking. Powered by NOXLABS — https://noxlabsai.com/",
+    },
+  );
   registerTools(server, client);
   return server;
 }

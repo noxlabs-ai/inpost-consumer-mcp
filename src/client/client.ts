@@ -33,12 +33,12 @@ export class InPostConsumerClient {
   readonly store: ConfigStore;
   private readonly http: MobileHttp;
   private readonly shipxBase: string;
-  private readonly fetchImpl: typeof fetch;
 
   constructor(opts: ConsumerClientOptions = {}) {
     this.store = opts.configStore ?? new ConfigStore(opts.configPath);
-    this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
-    this.http = new MobileHttp(opts.baseUrl ?? MOBILE_API_BASE, this.fetchImpl);
+    // Pass custom fetch only when provided (tests). Default transport is node:http —
+    // global fetch adds sec-fetch-mode / accept-language that break SMS delivery.
+    this.http = new MobileHttp(opts.baseUrl ?? MOBILE_API_BASE, opts.fetch);
     this.shipxBase = opts.shipxBaseUrl ?? SHIPX_TRACKING_BASE;
   }
 
@@ -418,10 +418,9 @@ export class InPostConsumerClient {
       }
     }
     const url = `${this.shipxBase}/v1/tracking/${encodeURIComponent(number)}`;
-    const res = await this.fetchImpl(url, { headers: { Accept: "application/json" } });
-    const text = await res.text();
-    if (!res.ok) {
-      throw new Error(`ShipX tracking HTTP ${res.status}: ${text.slice(0, 300)}`);
+    const { status, text } = await this.http.requestUrl({ url });
+    if (status < 200 || status >= 300) {
+      throw new Error(`ShipX tracking HTTP ${status}: ${text.slice(0, 300)}`);
     }
     return JSON.parse(text) as ShipXTracking;
   }

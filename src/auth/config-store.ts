@@ -40,11 +40,13 @@ export class ConfigStore {
     return cfg;
   }
 
-  updateAuthToken(phoneNumber: string, authToken: string): void {
+  updateAuthToken(phoneNumber: string, authToken: string, extra?: { refreshToken?: string; deviceUid?: string }): void {
     const cfg = this.load();
     const acc = cfg.accounts.find((a) => a.phoneNumber === phoneNumber);
     if (!acc) throw new Error(`No account for ${phoneNumber}`);
     acc.authToken = authToken;
+    if (extra?.refreshToken) acc.refreshToken = extra.refreshToken;
+    if (extra?.deviceUid) acc.deviceUid = extra.deviceUid;
     this.save(cfg);
   }
 }

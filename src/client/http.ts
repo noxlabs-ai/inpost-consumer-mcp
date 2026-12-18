@@ -2,9 +2,16 @@ import http from "node:http";
 import https from "node:https";
 import { MOBILE_API_BASE, InPostConsumerApiError } from "../auth/types.js";
 
-/** Matches the official InPost Mobile Android client identity used by community clients. */
-const DEFAULT_USER_AGENT =
-  "InPost-Mobile/3.23.0(32300001) (Android 9; unknown; unknown unknown; en)";
+/**
+ * Matches the real InPost Mobile app identity as observed via a live mitmproxy capture
+ * of v4.25.0 (iOS) in Dec 2026. The previously hardcoded 3.23.0 Android UA is stale —
+ * the mobile API has since moved to OAuth2/PKCE and requires x-app-id + device-uid on
+ * every call (see oauth.ts), not just a matching User-Agent.
+ */
+const DEFAULT_USER_AGENT = "InPost-Mobile/4.25.0 (1)-release (iOS 18.7; iPhone19,2; en)";
+
+/** Bundle id sent as `x-app-id` on every mobile API call (observed in capture). */
+export const APP_ID = "pl.inpost.inpostmobile";
 
 /**
  * Prefer Node's http/https over global fetch.
@@ -63,8 +70,13 @@ export class MobileHttp {
     method?: string;
     path: string;
     query?: Record<string, string | undefined>;
+    /** JSON body (object) or pre-encoded string (e.g. application/x-www-form-urlencoded). */
     body?: unknown;
+    /** Set when body is already a form-encoded string, to skip JSON.stringify + content-type. */
+    form?: boolean;
     authToken?: string;
+    /** Per-install UUID the real app sends as `device-uid` on every call (per-account). */
+    deviceUid?: string;
   }): Promise<T> {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(opts.query ?? {})) {
@@ -75,11 +87,16 @@ export class MobileHttp {
     const headers: Record<string, string> = {
       Accept: "application/json",
       "User-Agent": DEFAULT_USER_AGENT,
+      "x-app-id": APP_ID,
     };
-    // Live mobile API expects the raw JWT (no "Bearer " prefix).
-    if (opts.authToken) headers.Authorization = opts.authToken;
+    if (opts.deviceUid) headers["device-uid"] = opts.deviceUid;
+    // Real app sends `Authorization: Bearer <access_token>` (confirmed via capture).
+    if (opts.authToken) headers.Authorization = `Bearer ${opts.authToken}`;
     let body: string | undefined;
-    if (opts.body !== undefined) {
+    if (opts.form && typeof opts.body === "string") {
+      headers["Content-Type"] = "application/x-www-form-urlencoded";
+      body = opts.body;
+    } else if (opts.body !== undefined) {
       headers["Content-Type"] = "application/json; charset=UTF-8";
       body = JSON.stringify(opts.body);
     }

@@ -37,9 +37,9 @@ InPost’s consumer mobile API powers “my parcels”, locker open, and returns
 1. An **MCP server** so AI assistants can list parcels, track shipments, and (with care) open a locker.
 2. A **typed TypeScript client** you can import in your own scripts.
 
-Auth is SMS OTP → JWT + refresh token, stored in a local multi-account config file and refreshed automatically.
+Auth is OAuth2 Authorization Code + PKCE (InPost's hosted identity pages at `account.inpost-group.com`) → access + refresh token, stored in a local multi-account config file and refreshed automatically.
 
-**Sign-in:** call `inpost_consumer_login`. If a saved session exists, it refreshes tokens (no SMS). Otherwise it opens a localhost page for phone + SMS code. Secrets never go through the model. Pass `forceSms=true` to add another phone. If the MCP client supports URL elicitation, it will prompt you to open that page; otherwise the system browser is used.
+**Sign-in:** call `inpost_consumer_login`. If a saved session exists, it refreshes tokens with no further action. Otherwise it opens a localhost page: click through to InPost's own hosted sign-in (phone number, then an SMS code or an email confirmation link — whichever InPost asks for), then paste the final `.../callback?code=...` URL back into the page. This has to be a manual copy/paste because InPost's identity pages detect and block automated/CDP-driven browsers (Cloudflare bot protection) — even a visible, real-Chrome Playwright session gets rejected after solving a CAPTCHA.
 
 ---
 
@@ -47,7 +47,7 @@ Auth is SMS OTP → JWT + refresh token, stored in a local multi-account config 
 
 | Feature | Description |
 |--------|-------------|
-| **9 MCP tools** | Login (SMS), sessions, parcels, locker open/finish, track, returns |
+| **9 MCP tools** | Login (OAuth2/PKCE), sessions, parcels, locker open/finish, track, returns |
 | **Multi-account** | Several phone numbers in one local config (v2 store) |
 | **Auto token refresh** | Proactive expiry check + one 401 retry (not exposed as a tool) |
 | **ShipX tracking** | Public tracking via ShipX, with status cross-check on parcel lists |
@@ -143,11 +143,11 @@ Build first: `npm install && npm run build`.
 
 ## Tools
 
-Auth uses the current mobile endpoints: `POST /v1/account` (send OTP) and `POST /v1/account/verification` (confirm). Parcels use `GET /v4/parcels/tracked`.
+Auth uses InPost's OAuth2/PKCE identity server (`account.inpost-group.com/oauth2/authorize` + `POST /global/oauth2/token` on the mobile API host). Parcels use `GET /v4/parcels/tracked`. Every mobile API call requires `x-app-id: pl.inpost.inpostmobile` and a `device-uid` header alongside the bearer token.
 
 | Tool | When to use |
 |------|-------------|
-| `inpost_consumer_login` | Refresh saved session, or browser SMS if needed (`forceSms` to add a phone) |
+| `inpost_consumer_login` | Refresh saved session, or open the browser OAuth2/PKCE hand-off if needed (`forceSms` to add a phone) |
 | `inpost_consumer_logout` | Sign out one or all phones |
 | `inpost_consumer_login_sessions` | Show signed-in phones / expiry |
 | `inpost_consumer_list_parcels` | List your parcels |
@@ -177,14 +177,16 @@ Auth uses the current mobile endpoints: `POST /v1/account` (send OTP) and `POST 
 import { InPostConsumerClient } from "inpost-consumer-mcp";
 
 const client = new InPostConsumerClient();
-await client.sendSmsCode("+48123456789");
-await client.confirmSmsCode("+48123456789", "123456");
+const { authorizeUrl } = client.startLogin();
+console.log("Open in a real browser:", authorizeUrl);
+// ...user signs in, copies the final https://account.inpost-group.com/callback?code=... URL...
+await client.completeLogin(pastedCallbackUrl);
 const parcels = await client.listParcels({ statuses: ["ready_to_pickup"] });
 ```
 
-Also exported: `createMcpServer`, `ConfigStore`, JWT helpers, status helpers, `startLoginUi`, `openBrowser`, and `TOOL_NAMES`.
+Also exported: `createMcpServer`, `ConfigStore`, JWT helpers, status helpers, `startLoginUi`, `openBrowser`, OAuth2/PKCE helpers (`createPkce`, `buildAuthorizeUrl`, `exchangeCodeForTokens`, `refreshTokens`), and `TOOL_NAMES`.
 
-The library still exposes `sendSmsCode` / `confirmSmsCode` for programmatic use. The MCP server uses a localhost browser UI instead so OTP codes never enter the chat.
+The library exposes `startLogin()` / `completeLogin()` for programmatic use. The MCP server's localhost UI wraps the same two calls with a "paste the callback URL" step, since InPost's hosted sign-in blocks automated browsers.
 
 ---
 
@@ -200,7 +202,7 @@ flowchart LR
 ```
 
 1. The MCP host starts `inpost-consumer-mcp` as a subprocess.
-2. `inpost_consumer_login` refreshes a saved session when possible; otherwise opens a localhost page for SMS OTP and writes tokens to the local config file.
+2. `inpost_consumer_login` refreshes a saved session when possible; otherwise opens a localhost page that hands off to InPost's hosted OAuth2/PKCE sign-in (phone + SMS or email confirmation), then writes the exchanged tokens to the local config file.
 3. Parcel / locker / returns tools call the mobile API with auto-refreshed JWTs.
 4. Tracking uses ShipX; parcel lists can cross-check public status.
 

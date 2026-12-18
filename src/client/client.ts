@@ -1,17 +1,15 @@
 import { ConfigStore } from "../auth/config-store.js";
 import { decodeJwt, isJwtExpired } from "../auth/jwt.js";
+import { buildAuthorizeUrl, createPkce, exchangeCodeForTokens, generateDeviceUid, refreshTokens, type PkceState } from "../auth/oauth.js";
 import { MOBILE_API_BASE, SHIPX_TRACKING_BASE, InPostConsumerApiError, type AccountTokens } from "../auth/types.js";
 import { MobileHttp } from "./http.js";
-import { phoneNumberBody } from "./phone.js";
 import { reconcileParcelStatus, statusMatchesFilter } from "./status.js";
 import type {
   AccountInfo,
   CompartmentOpenResponse,
   CompartmentValidateResponse,
-  ConfirmSmsResponse,
   ListedParcel,
   Parcel,
-  RefreshTokenResponse,
   ReturnTicket,
   ReturnTicketsResponse,
   ShipXTracking,
@@ -31,41 +29,77 @@ export interface ConsumerClientOptions {
 
 export class InPostConsumerClient {
   readonly store: ConfigStore;
+  private readonly baseUrl: string;
   private readonly http: MobileHttp;
   private readonly shipxBase: string;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly pendingLogins = new Map<string, PkceState>();
 
   constructor(opts: ConsumerClientOptions = {}) {
     this.store = opts.configStore ?? new ConfigStore(opts.configPath);
+    this.baseUrl = opts.baseUrl ?? MOBILE_API_BASE;
+    this.fetchImpl = opts.fetch;
     // Pass custom fetch only when provided (tests). Default transport is node:http —
     // global fetch adds sec-fetch-mode / accept-language that break SMS delivery.
-    this.http = new MobileHttp(opts.baseUrl ?? MOBILE_API_BASE, opts.fetch);
+    this.http = new MobileHttp(this.baseUrl, opts.fetch);
     this.shipxBase = opts.shipxBaseUrl ?? SHIPX_TRACKING_BASE;
   }
 
-  // --- Auth (current mobile API: POST /v1/account + /v1/account/verification) ---
+  // --- Auth: as of the app's OAuth2/OIDC migration, login is a hosted web flow against
+  // account.inpost-group.com, not a bare SMS-OTP REST call (see auth/oauth.ts). It's a
+  // manual two-step handoff rather than an automated browser: driving the login page via
+  // CDP/Playwright trips InPost's Cloudflare bot detection (confirmed live — CAPTCHA
+  // solves but the next request fails with "Connection problem"), so the user must
+  // complete the hosted login in their own regular browser tab, then hand the final
+  // callback URL back to us for the token exchange. ---
 
-  async sendSmsCode(phoneNumber: string): Promise<void> {
-    await this.http.request({
-      method: "POST",
-      path: "/v1/account",
-      body: phoneNumberBody(phoneNumber),
-    });
+  /**
+   * Step 1: returns the URL to open in a normal (non-automated) browser. The user
+   * completes whatever challenge InPost presents there (phone + SMS, or phone + email
+   * magic link — both observed live) and ends up on a `.../callback?code=...` page.
+   */
+  startLogin(): { authorizeUrl: string; state: string } {
+    const pkce = createPkce();
+    this.pendingLogins.set(pkce.state, pkce);
+    return { authorizeUrl: buildAuthorizeUrl(pkce), state: pkce.state };
   }
 
-  async confirmSmsCode(phoneNumber: string, smsCode: string): Promise<AccountTokens> {
-    const data = await this.http.request<ConfirmSmsResponse>({
-      method: "POST",
-      path: "/v1/account/verification",
-      body: {
-        ...phoneNumberBody(phoneNumber),
-        smsCode,
-        devicePlatform: "Android",
-      },
-    });
+  /**
+   * Step 2: pass the final `https://account.inpost-group.com/callback?code=...&state=...`
+   * URL (or just the bare authorization code, if `state` is passed separately) copied from
+   * the browser's address bar after finishing the hosted login.
+   */
+  async completeLogin(callbackUrlOrCode: string, state?: string): Promise<AccountTokens> {
+    let code = callbackUrlOrCode.trim();
+    let matchedState = state;
+    if (code.includes("://")) {
+      const parsed = new URL(code);
+      code = parsed.searchParams.get("code") ?? "";
+      matchedState = matchedState ?? parsed.searchParams.get("state") ?? undefined;
+    }
+    if (!code) throw new Error("No authorization code found in the provided value.");
+
+    const pkce = matchedState
+      ? this.pendingLogins.get(matchedState)
+      : this.pendingLogins.size === 1
+        ? [...this.pendingLogins.values()][0]
+        : undefined;
+    if (!pkce) {
+      throw new Error(
+        "Could not match this login to a pending startLogin() call (missing/ambiguous state). Call startLogin() again.",
+      );
+    }
+    this.pendingLogins.delete(pkce.state);
+
+    const deviceUid = generateDeviceUid();
+    const tokens = await exchangeCodeForTokens(code, pkce.verifier, deviceUid, this.baseUrl, this.fetchImpl);
+    const claims = decodeJwt(tokens.access_token);
+    const phoneNumber = `${claims.phone_prefix ?? ""}${claims.phone ?? ""}` || String(claims.sub ?? "unknown");
     const account: AccountTokens = {
       phoneNumber,
-      authToken: data.authToken,
-      refreshToken: data.refreshToken,
+      authToken: tokens.access_token,
+      refreshToken: tokens.refresh_token,
+      deviceUid,
     };
     this.store.upsertAccount(account);
     return account;
@@ -87,13 +121,15 @@ export class InPostConsumerClient {
   }
 
   async refreshAccount(account: AccountTokens): Promise<AccountTokens> {
-    const data = await this.http.request<RefreshTokenResponse>({
-      method: "POST",
-      path: "/v1/authenticate",
-      body: { phoneOS: "Android", refreshToken: account.refreshToken },
+    const deviceUid = account.deviceUid ?? generateDeviceUid();
+    const data = await refreshTokens(account.refreshToken, deviceUid, this.baseUrl, this.fetchImpl);
+    account.authToken = data.access_token;
+    account.refreshToken = data.refresh_token;
+    account.deviceUid = deviceUid;
+    this.store.updateAuthToken(account.phoneNumber, data.access_token, {
+      refreshToken: data.refresh_token,
+      deviceUid,
     });
-    account.authToken = data.authToken;
-    this.store.updateAuthToken(account.phoneNumber, data.authToken);
     return account;
   }
 
@@ -117,12 +153,20 @@ export class InPostConsumerClient {
   ): Promise<{ data: T; account: AccountTokens }> {
     account = await this.ensureFreshToken(account);
     try {
-      const data = await this.http.request<T>({ ...opts, authToken: account.authToken });
+      const data = await this.http.request<T>({
+        ...opts,
+        authToken: account.authToken,
+        deviceUid: account.deviceUid,
+      });
       return { data, account };
     } catch (err) {
       if (!(err instanceof InPostConsumerApiError) || err.status !== 401) throw err;
       account = await this.refreshAccount(account);
-      const data = await this.http.request<T>({ ...opts, authToken: account.authToken });
+      const data = await this.http.request<T>({
+        ...opts,
+        authToken: account.authToken,
+        deviceUid: account.deviceUid,
+      });
       return { data, account };
     }
   }

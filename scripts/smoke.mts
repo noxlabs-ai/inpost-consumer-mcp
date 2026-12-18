@@ -32,6 +32,7 @@ async function main() {
     if (decodeJwt(makeJwt(60)).sub !== "+48111111111") throw new Error("jwt decode failed");
 
     let calls = 0;
+    const trackedShipments = new Set<string>();
     const client = new InPostConsumerClient({
       configStore: store,
       fetch: async (input, init) => {
@@ -53,11 +54,19 @@ async function main() {
                   openCode: "654321",
                   senderName: "ReallyReady",
                 },
+                {
+                  shipmentNumber: "520000000000000000000003",
+                  status: "DELIVERED",
+                  openCode: "000000",
+                  senderName: "AlreadyDelivered",
+                },
               ],
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
         }
+        const tracked = url.match(/\/v1\/tracking\/(\d+)/);
+        if (tracked?.[1]) trackedShipments.add(tracked[1]);
         if (url.includes("/v1/tracking/520000000000000000000001")) {
           return new Response(JSON.stringify({ tracking_number: "520000000000000000000001", status: "delivered" }), {
             status: 200,
@@ -70,8 +79,8 @@ async function main() {
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
         }
-        if (url.includes("/v1/authenticate")) {
-          return new Response(JSON.stringify({ authToken: makeJwt(3600) }), {
+        if (url.includes("/global/oauth2/token")) {
+          return new Response(JSON.stringify({ access_token: makeJwt(3600), refresh_token: "refresh2" }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           });
@@ -84,19 +93,34 @@ async function main() {
     });
 
     const parcels = await client.listParcels();
-    if (parcels.length !== 2) throw new Error(`listParcels expected 2, got ${parcels.length}`);
+    if (parcels.length !== 3) throw new Error(`listParcels expected 3, got ${parcels.length}`);
     const stale = parcels.find((p) => p.shipmentNumber?.endsWith("001"));
     const ready = parcels.find((p) => p.shipmentNumber?.endsWith("002"));
+    const delivered = parcels.find((p) => p.shipmentNumber?.endsWith("003"));
     if (stale?.status !== "DELIVERED" || stale?.mobileStatus !== "READY_TO_PICKUP" || stale?.shipxStatus !== "delivered") {
       throw new Error(`ShipX reconcile failed for stale parcel: ${JSON.stringify(stale)}`);
     }
     if (ready?.status !== "READY_TO_PICKUP") {
       throw new Error(`expected READY_TO_PICKUP, got ${ready?.status}`);
     }
+    if (delivered?.status !== "DELIVERED" || delivered.shipxChecked !== false) {
+      throw new Error(`delivered parcel should skip ShipX: ${JSON.stringify(delivered)}`);
+    }
+    if (trackedShipments.has("520000000000000000000003")) {
+      throw new Error("already-delivered parcel triggered ShipX");
+    }
 
     const waiting = await client.listParcels({ statuses: ["ready_to_pickup"] });
     if (waiting.length !== 1 || waiting[0]?.shipmentNumber !== "520000000000000000000002") {
       throw new Error(`ready_to_pickup filter failed: ${JSON.stringify(waiting)}`);
+    }
+
+    const active = await client.listParcels({ activeOnly: true });
+    if (active.length !== 1 || active[0]?.shipmentNumber !== "520000000000000000000002") {
+      throw new Error(`activeOnly failed: ${JSON.stringify(active)}`);
+    }
+    if (trackedShipments.has("520000000000000000000003")) {
+      throw new Error("activeOnly tracked an already-delivered parcel");
     }
 
     const noShipx = await client.listParcels({ crossCheckShipX: false, statuses: ["READY_TO_PICKUP"] });
@@ -110,36 +134,23 @@ async function main() {
     }
     if (!server.server) throw new Error("missing server");
 
-    // Login UI: bind localhost, reject bad token, accept mocked SMS confirm
+    // Login UI: bind localhost, reject bad token, drive the real manual-paste OAuth
+    // handoff end to end (startLogin -> user pastes callback URL -> completeLogin),
+    // with a mocked fetch standing in for InPost's token endpoint.
     const { startLoginUi } = await import("../src/auth/login-ui.js");
-    let smsCalls = 0;
-    let confirmCalls = 0;
+    let tokenCalls = 0;
     const loginClient = new InPostConsumerClient({
       configStore: store,
       fetch: async (input, init) => {
         const url = String(input);
-        const body = init?.body ? JSON.parse(String(init.body)) : {};
-        if (url.includes("/v1/account/verification")) {
-          confirmCalls += 1;
-          if (body.smsCode !== "999999") {
-            return new Response(JSON.stringify({ message: "bad code" }), { status: 400 });
-          }
+        if (url.includes("/global/oauth2/token")) {
+          tokenCalls += 1;
           return new Response(
-            JSON.stringify({ authToken: makeJwt(3600), refreshToken: "refresh2" }),
+            JSON.stringify({ access_token: makeJwt(3600), refresh_token: "refresh2" }),
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
         }
-        if (url.endsWith("/v1/account") || url.includes("/v1/account?")) {
-          smsCalls += 1;
-          return new Response(JSON.stringify({}), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        return new Response(JSON.stringify({}), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+        return new Response(JSON.stringify({}), { status: 200 });
       },
     });
 
@@ -152,25 +163,30 @@ async function main() {
       throw new Error("login page missing");
     }
 
-    const sendRes = await fetch(`http://127.0.0.1:${ui.port}/api/send-sms`, {
+    const startRes = await fetch(`http://127.0.0.1:${ui.port}/api/start-oauth`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Login-Token": ui.token },
-      body: JSON.stringify({ phoneNumber: "+48222222222", token: ui.token }),
+      body: JSON.stringify({ token: ui.token }),
     });
-    if (!sendRes.ok) throw new Error(`send-sms failed: ${await sendRes.text()}`);
+    if (!startRes.ok) throw new Error(`start-oauth failed: ${await startRes.text()}`);
+    const { authorizeUrl } = await startRes.json();
+    const state = new URL(authorizeUrl).searchParams.get("state");
+    if (!state) throw new Error("authorizeUrl missing state");
 
-    const confirmRes = await fetch(`http://127.0.0.1:${ui.port}/api/confirm`, {
+    // Simulate the user completing the hosted login and pasting back the callback URL.
+    const fakeCallbackUrl = `https://account.inpost-group.com/callback?code=fake-code&state=${state}`;
+    const completeRes = await fetch(`http://127.0.0.1:${ui.port}/api/complete-oauth`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Login-Token": ui.token },
-      body: JSON.stringify({ phoneNumber: "+48222222222", smsCode: "999999", token: ui.token }),
+      body: JSON.stringify({ token: ui.token, callbackUrl: fakeCallbackUrl }),
     });
-    if (!confirmRes.ok) throw new Error(`confirm failed: ${await confirmRes.text()}`);
+    if (!completeRes.ok) throw new Error(`complete-oauth failed: ${await completeRes.text()}`);
 
     const loginResult = await ui.completed;
-    if (loginResult.status !== "success" || loginResult.phoneNumber !== "+48222222222") {
+    if (loginResult.status !== "success") {
       throw new Error(`login ui result: ${JSON.stringify(loginResult)}`);
     }
-    if (smsCalls < 1 || confirmCalls < 1) throw new Error("expected SMS + confirm API calls");
+    if (tokenCalls < 1) throw new Error("expected a token exchange call");
     await ui.close();
 
     console.log(`Smoke OK: config + jwt + listParcels (fetchCalls=${calls}) + login-ui + ${TOOL_NAMES.length} tools`);

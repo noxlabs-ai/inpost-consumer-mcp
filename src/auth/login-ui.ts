@@ -23,8 +23,6 @@ export type LoginUiResult =
   | { status: "error"; message: string };
 
 interface SessionState {
-  phoneNumber?: string;
-  smsSent: boolean;
   result?: LoginUiResult;
   timer: NodeJS.Timeout;
   server: Server;
@@ -229,20 +227,19 @@ function loginPageHtml(token: string): string {
     <div class="brand"><span class="badge">InPost</span></div>
     <div id="formView">
       <h1>Sign in to Consumer MCP</h1>
-      <p class="lead">Enter your phone number. We’ll text you a one-time code — same flow as the InPost app. Your code never goes through the chat.</p>
+      <p class="lead">InPost's sign-in now runs on their own hosted page and blocks automated browsers, so it has to happen in a real tab you control: open the link below in your normal browser, finish whatever InPost asks for (phone number, then an SMS code or email confirmation link), and paste the final page's URL back here.</p>
 
       <div class="row">
-        <label for="phone">Phone number (E.164)</label>
-        <input id="phone" type="tel" autocomplete="tel" placeholder="+48123456789" />
+        <button id="openBtn" type="button">1. Open InPost sign-in page</button>
       </div>
 
-      <div id="codeRow" class="row hidden">
-        <label for="code">SMS code</label>
-        <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" />
+      <div class="row">
+        <label for="callback">2. Paste the final URL here (starts with https://account.inpost-group.com/callback?code=...)</label>
+        <input id="callback" type="text" autocomplete="off" placeholder="https://account.inpost-group.com/callback?code=..." />
       </div>
 
-      <button id="primaryBtn" type="button">Send SMS code</button>
-      <button id="resendBtn" class="secondary hidden" type="button">Resend code</button>
+      <button id="primaryBtn" type="button">3. Finish sign-in</button>
+      <button id="cancelBtn" class="secondary" type="button">Cancel</button>
       <p id="msg" class="msg" role="status"></p>
     </div>
 
@@ -255,17 +252,15 @@ function loginPageHtml(token: string): string {
   </main>
   <script>
     const token = ${JSON.stringify(token)};
-    const phoneEl = document.getElementById("phone");
-    const codeEl = document.getElementById("code");
-    const codeRow = document.getElementById("codeRow");
+    const openBtn = document.getElementById("openBtn");
+    const callbackEl = document.getElementById("callback");
     const primaryBtn = document.getElementById("primaryBtn");
-    const resendBtn = document.getElementById("resendBtn");
+    const cancelBtn = document.getElementById("cancelBtn");
     const msg = document.getElementById("msg");
     const formView = document.getElementById("formView");
     const doneView = document.getElementById("doneView");
     const doneDetail = document.getElementById("doneDetail");
-
-    let step = "phone"; // phone | code
+    let authorizeUrl = null;
 
     function setMsg(text, kind) {
       msg.textContent = text || "";
@@ -276,41 +271,39 @@ function loginPageHtml(token: string): string {
       const res = await fetch(path, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Login-Token": token },
-        body: JSON.stringify(body),
+        body: JSON.stringify(body || {}),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.message || ("Request failed (" + res.status + ")"));
       return data;
     }
 
-    async function sendSms() {
-      const phoneNumber = phoneEl.value.trim();
-      setMsg("Sending code…");
-      primaryBtn.disabled = true;
-      resendBtn.disabled = true;
-      try {
-        await api("/api/send-sms", { phoneNumber, token });
-        step = "code";
-        codeRow.classList.remove("hidden");
-        resendBtn.classList.remove("hidden");
-        primaryBtn.textContent = "Confirm & sign in";
-        setMsg("Code sent. Check your SMS.", "ok");
-        codeEl.focus();
-      } catch (e) {
-        setMsg(e.message || String(e), "error");
-      } finally {
-        primaryBtn.disabled = false;
-        resendBtn.disabled = false;
-      }
+    async function ensureAuthorizeUrl() {
+      if (authorizeUrl) return authorizeUrl;
+      const data = await api("/api/start-oauth", { token });
+      authorizeUrl = data.authorizeUrl;
+      return authorizeUrl;
     }
 
-    async function confirm() {
-      const phoneNumber = phoneEl.value.trim();
-      const smsCode = codeEl.value.trim();
-      setMsg("Signing in…");
-      primaryBtn.disabled = true;
+    openBtn.addEventListener("click", async () => {
       try {
-        const data = await api("/api/confirm", { phoneNumber, smsCode, token });
+        const url = await ensureAuthorizeUrl();
+        window.open(url, "_blank", "noopener");
+      } catch (e) {
+        setMsg(e.message || String(e), "error");
+      }
+    });
+
+    primaryBtn.addEventListener("click", async () => {
+      const callbackUrl = callbackEl.value.trim();
+      if (!callbackUrl) {
+        setMsg("Paste the final callback URL first.", "error");
+        return;
+      }
+      primaryBtn.disabled = true;
+      setMsg("Signing in…");
+      try {
+        const data = await api("/api/complete-oauth", { token, callbackUrl });
         formView.classList.add("hidden");
         doneView.classList.remove("hidden");
         doneDetail.textContent = "Signed in as " + data.phoneNumber + ". You can close this tab and return to your agent.";
@@ -318,23 +311,11 @@ function loginPageHtml(token: string): string {
         setMsg(e.message || String(e), "error");
         primaryBtn.disabled = false;
       }
-    }
-
-    primaryBtn.addEventListener("click", () => {
-      if (step === "phone") sendSms();
-      else confirm();
     });
-    resendBtn.addEventListener("click", sendSms);
-    codeEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") confirm();
+    cancelBtn.addEventListener("click", async () => {
+      await api("/api/cancel", { token }).catch(() => {});
+      setMsg("Cancelled.");
     });
-    phoneEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        if (step === "phone") sendSms();
-        else confirm();
-      }
-    });
-    phoneEl.focus();
   </script>
 </body>
 </html>`;
@@ -393,44 +374,32 @@ export async function startLoginUi(
         return;
       }
 
-      if (method === "POST" && url.pathname === "/api/send-sms") {
+      if (method === "POST" && url.pathname === "/api/start-oauth") {
         const body = await readJson(req);
         const headerToken = req.headers["x-login-token"];
         if (body.token !== token && headerToken !== token) {
           sendJson(res, 403, { message: "Invalid login session" });
           return;
         }
-        const phoneNumber = String(body.phoneNumber ?? "").trim();
-        if (!phoneNumber) {
-          sendJson(res, 400, { message: "Phone number is required" });
-          return;
-        }
-        try {
-          await client.sendSmsCode(phoneNumber);
-          state.phoneNumber = phoneNumber;
-          state.smsSent = true;
-          sendJson(res, 200, { sent: true, phoneNumber });
-        } catch (err) {
-          sendJson(res, 400, { message: apiErrorMessage(err) });
-        }
+        const { authorizeUrl } = client.startLogin();
+        sendJson(res, 200, { authorizeUrl });
         return;
       }
 
-      if (method === "POST" && url.pathname === "/api/confirm") {
+      if (method === "POST" && url.pathname === "/api/complete-oauth") {
         const body = await readJson(req);
         const headerToken = req.headers["x-login-token"];
         if (body.token !== token && headerToken !== token) {
           sendJson(res, 403, { message: "Invalid login session" });
           return;
         }
-        const phoneNumber = String(body.phoneNumber ?? state.phoneNumber ?? "").trim();
-        const smsCode = String(body.smsCode ?? "").trim();
-        if (!phoneNumber || !smsCode) {
-          sendJson(res, 400, { message: "Phone number and SMS code are required" });
+        const callbackUrl = String(body.callbackUrl ?? "").trim();
+        if (!callbackUrl) {
+          sendJson(res, 400, { message: "callbackUrl is required" });
           return;
         }
         try {
-          const account = await client.confirmSmsCode(phoneNumber, smsCode);
+          const account = await client.completeLogin(callbackUrl);
           const accounts = client.listAccounts();
           sendJson(res, 200, { loggedIn: true, phoneNumber: account.phoneNumber, accounts });
           finish({ status: "success", phoneNumber: account.phoneNumber, accounts });
@@ -454,7 +423,6 @@ export async function startLoginUi(
 
   // Assign before listen so early requests see a defined state.
   state = {
-    smsSent: false,
     timer: setTimeout(() => finish({ status: "timeout" }), ttlMs),
     server,
   };

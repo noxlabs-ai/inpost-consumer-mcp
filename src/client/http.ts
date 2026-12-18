@@ -2,9 +2,28 @@ import http from "node:http";
 import https from "node:https";
 import { MOBILE_API_BASE, InPostConsumerApiError } from "../auth/types.js";
 
-/** Matches the official InPost Mobile Android client identity used by community clients. */
-const DEFAULT_USER_AGENT =
-  "InPost-Mobile/3.23.0(32300001) (Android 9; unknown; unknown unknown; en)";
+/**
+ * Matches the real InPost Mobile app identity as observed via a live mitmproxy capture
+ * of v4.25.0 (iOS) in Dec 2026. The previously hardcoded 3.23.0 Android UA is stale —
+ * the mobile API has since moved to OAuth2/PKCE and requires x-app-id + device-uid on
+ * every call (see oauth.ts), not just a matching User-Agent.
+ */
+const DEFAULT_USER_AGENT = "InPost-Mobile/4.25.0 (1)-release (iOS 18.7; iPhone19,2; en)";
+
+/** Bundle id sent as `x-app-id` on every mobile API call (observed in capture). */
+export const APP_ID = "pl.inpost.inpostmobile";
+
+/**
+ * Unconditional GETs sometimes come back `304 Not Modified` with an empty body.
+ * InPost's `/v4/parcels/tracked` uses `ETag` / `If-None-Match` as a page cursor,
+ * and 304 means "nothing further" — other clients also see it on the first
+ * request, with no validator, when nothing changed or the call was rate-limited.
+ * This client does not send `If-None-Match`, `If-Modified-Since`, or
+ * `updatedAfter`, and it does not keep a response cache, so an empty 304 is
+ * not an empty parcel list. A repeat of the same GET returns the full snapshot.
+ * POST is not retried (locker open must not run twice).
+ */
+const EMPTY_NOT_MODIFIED_ATTEMPTS = 3;
 
 /**
  * Prefer Node's http/https over global fetch.
@@ -63,8 +82,13 @@ export class MobileHttp {
     method?: string;
     path: string;
     query?: Record<string, string | undefined>;
+    /** JSON body (object) or pre-encoded string (e.g. application/x-www-form-urlencoded). */
     body?: unknown;
+    /** Set when body is already a form-encoded string, to skip JSON.stringify + content-type. */
+    form?: boolean;
     authToken?: string;
+    /** Per-install UUID the real app sends as `device-uid` on every call (per-account). */
+    deviceUid?: string;
   }): Promise<T> {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(opts.query ?? {})) {
@@ -75,11 +99,16 @@ export class MobileHttp {
     const headers: Record<string, string> = {
       Accept: "application/json",
       "User-Agent": DEFAULT_USER_AGENT,
+      "x-app-id": APP_ID,
     };
-    // Live mobile API expects the raw JWT (no "Bearer " prefix).
-    if (opts.authToken) headers.Authorization = opts.authToken;
+    if (opts.deviceUid) headers["device-uid"] = opts.deviceUid;
+    // Real app sends `Authorization: Bearer <access_token>` (confirmed via capture).
+    if (opts.authToken) headers.Authorization = `Bearer ${opts.authToken}`;
     let body: string | undefined;
-    if (opts.body !== undefined) {
+    if (opts.form && typeof opts.body === "string") {
+      headers["Content-Type"] = "application/x-www-form-urlencoded";
+      body = opts.body;
+    } else if (opts.body !== undefined) {
       headers["Content-Type"] = "application/json; charset=UTF-8";
       body = JSON.stringify(opts.body);
     }
@@ -91,12 +120,18 @@ export class MobileHttp {
     } catch {
       // keep text
     }
+    // A 304 that still carries a body is usable. An empty one was already retried.
+    if (status === 304 && text.trim()) return parsed as T;
     if (status < 200 || status >= 300) {
-      throw new InPostConsumerApiError({
-        message: `InPost mobile API ${status}: ${typeof parsed === "object" && parsed && "message" in parsed ? String((parsed as { message: unknown }).message) : text.slice(0, 300)}`,
-        status,
-        body: parsed,
-      });
+      const detail =
+        typeof parsed === "object" && parsed && "message" in parsed
+          ? String((parsed as { message: unknown }).message)
+          : text.slice(0, 300);
+      const message =
+        status === 304
+          ? "InPost mobile API 304: not modified (empty body, no cached snapshot)"
+          : `InPost mobile API ${status}: ${detail}`;
+      throw new InPostConsumerApiError({ message, status, body: parsed });
     }
     return parsed as T;
   }
@@ -117,6 +152,25 @@ export class MobileHttp {
   }
 
   private async send(
+    url: string,
+    method: string,
+    headers: Record<string, string>,
+    body?: string,
+  ): Promise<{ status: number; text: string }> {
+    const retryEmptyNotModified = method.toUpperCase() === "GET" || method.toUpperCase() === "HEAD";
+    const attempts = retryEmptyNotModified ? EMPTY_NOT_MODIFIED_ATTEMPTS : 1;
+    let last: { status: number; text: string } = { status: 0, text: "" };
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      last = await this.dispatch(url, method, headers, body);
+      if (last.status !== 304) return last;
+      // Non-empty 304 is unusual (the spec forbids a body) but don't discard it.
+      if (last.text.trim()) return last;
+      if (!retryEmptyNotModified) return last;
+    }
+    return last;
+  }
+
+  private async dispatch(
     url: string,
     method: string,
     headers: Record<string, string>,

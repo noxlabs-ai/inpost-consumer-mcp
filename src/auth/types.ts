@@ -17,6 +17,9 @@ export interface AccountTokens {
   phoneNumber: string;
   authToken: string;
   refreshToken: string;
+  /** Per-install UUID sent as `device-uid` on every mobile API call. Generated once per
+   * account on login and reused for subsequent calls/refreshes. */
+  deviceUid?: string;
 }
 
 export interface ConsumerConfigFile {
@@ -27,5 +30,8 @@ export interface ConsumerConfigFile {
 export interface JwtClaims {
   sub?: string;
   exp?: number;
+  /** Present on access tokens issued by the OAuth2/OIDC flow (account.inpost-group.com). */
+  phone?: string;
+  phone_prefix?: string;
   [key: string]: unknown;
 }

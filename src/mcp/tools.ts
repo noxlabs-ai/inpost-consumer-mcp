@@ -207,13 +207,27 @@ export function registerTools(server: McpServer, client: InPostConsumerClient): 
     {
       title: "List my parcels",
       description:
-        "List your InPost parcels (status, locker, pickup code when available). Statuses are kept up to date with public tracking. Optional filter by status (e.g. ready_to_pickup, delivered) — case does not matter.",
+        "List your InPost parcels (status, locker, pickup code when available). In-progress parcels are cross-checked with public tracking. Parcels already delivered, collected, or canceled are not looked up again. Pass activeOnly=true to hide delivered, collected, canceled, returned, and expired parcels. Pass summary=true to omit QR codes and status history. Optional statuses filter (e.g. ready_to_pickup, delivered) — case does not matter. With activeOnly, a parcel must match both.",
       inputSchema: {
         phoneNumbers,
         statuses: z
           .array(z.string())
           .optional()
-          .describe("Only parcels in these statuses, e.g. ready_to_pickup, delivered"),
+          .describe(
+            "Only parcels in these statuses, e.g. ready_to_pickup, delivered. Case does not matter. With activeOnly, a parcel must match both.",
+          ),
+        activeOnly: z
+          .boolean()
+          .optional()
+          .describe(
+            "Only parcels still in progress. Hides delivered, collected, canceled, returned, and expired parcels, including ones tracking has already finished.",
+          ),
+        summary: z
+          .boolean()
+          .optional()
+          .describe(
+            "Shorter parcel objects: status, locker, sender, and pickup code, without QR codes or status history. Omit for the full parcel payload.",
+          ),
       },
       annotations: { readOnlyHint: true },
     },
@@ -223,6 +237,8 @@ export function registerTools(server: McpServer, client: InPostConsumerClient): 
           await client.listParcels({
             phoneNumbers: args.phoneNumbers,
             statuses: args.statuses,
+            activeOnly: args.activeOnly,
+            summary: args.summary,
             crossCheckShipX: true,
           }),
         );

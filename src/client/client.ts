@@ -3,11 +3,17 @@ import { decodeJwt, isJwtExpired } from "../auth/jwt.js";
 import { buildAuthorizeUrl, createPkce, exchangeCodeForTokens, generateDeviceUid, refreshTokens, type PkceState } from "../auth/oauth.js";
 import { MOBILE_API_BASE, SHIPX_TRACKING_BASE, InPostConsumerApiError, type AccountTokens } from "../auth/types.js";
 import { MobileHttp } from "./http.js";
-import { reconcileParcelStatus, statusMatchesFilter } from "./status.js";
+import {
+  isActiveParcelStatus,
+  reconcileParcelStatus,
+  shouldCrossCheckParcelStatus,
+  statusMatchesFilter,
+} from "./status.js";
 import type {
   AccountInfo,
   CompartmentOpenResponse,
   CompartmentValidateResponse,
+  DeliveryPointData,
   ListedParcel,
   Parcel,
   ReturnTicket,
@@ -17,6 +23,24 @@ import type {
 
 interface TrackedParcelsResponse {
   parcels?: Parcel[];
+}
+
+export interface ListParcelsOptions {
+  phoneNumbers?: string[];
+  statuses?: string[];
+  /** Default true. Set false to skip ShipX and return mobile statuses only. */
+  crossCheckShipX?: boolean;
+  /**
+   * When true, return only parcels still in progress. Delivered, collected,
+   * canceled, returned, and expired parcels are omitted after reconciliation,
+   * so a mobile status that ShipX has since finished is not included.
+   */
+  activeOnly?: boolean;
+  /**
+   * When true, drop QR codes, status history, and other bulky fields.
+   * Omit for the full parcel payload (the default).
+   */
+  summary?: boolean;
 }
 
 export interface ConsumerClientOptions {
@@ -221,16 +245,13 @@ export class InPostConsumerClient {
   // --- Parcels ---
 
   /**
-   * List tracked parcels. By default cross-checks each parcel against public ShipX
-   * tracking and sets `status` to the reconciled value (ShipX wins when available),
-   * because mobile `/v4/parcels/tracked` can lag behind real delivery state.
+   * List tracked parcels. By default cross-checks in-progress parcels against
+   * public ShipX tracking and sets `status` to the reconciled value (ShipX wins
+   * when available), because mobile `/v4/parcels/tracked` can lag behind real
+   * delivery state. Parcels the mobile API already marks delivered, collected,
+   * or canceled are not looked up again.
    */
-  async listParcels(opts?: {
-    phoneNumbers?: string[];
-    statuses?: string[];
-    /** Default true. Set false to skip ShipX and return mobile statuses only. */
-    crossCheckShipX?: boolean;
-  }): Promise<ListedParcel[]> {
+  async listParcels(opts?: ListParcelsOptions): Promise<ListedParcel[]> {
     const accounts = this.selectAccounts(opts?.phoneNumbers);
     if (!accounts.length) throw new Error("No logged-in accounts. Call inpost_consumer_login first.");
     const crossCheck = opts?.crossCheckShipX !== false;
@@ -251,28 +272,42 @@ export class InPostConsumerClient {
     }
 
     if (crossCheck && out.length) {
-      await Promise.all(
-        out.map(async (parcel) => {
-          const sn = parcel.shipmentNumber?.trim();
-          if (!sn) {
-            parcel.shipxChecked = false;
-            return;
-          }
-          try {
-            const tracking = await this.track(sn);
-            parcel.shipxChecked = true;
-            parcel.shipxStatus = tracking.status;
-            parcel.status = reconcileParcelStatus(parcel.mobileStatus, tracking.status);
-          } catch (err) {
-            parcel.shipxChecked = true;
-            parcel.shipxError = err instanceof Error ? err.message : String(err);
-            parcel.status = reconcileParcelStatus(parcel.mobileStatus, undefined);
-          }
-        }),
-      );
+      const jobs: Promise<void>[] = [];
+      for (const parcel of out) {
+        const sn = parcel.shipmentNumber?.trim();
+        if (!sn) {
+          parcel.shipxChecked = false;
+          continue;
+        }
+        if (!shouldCrossCheckParcelStatus(parcel.mobileStatus, { activeOnly: opts?.activeOnly })) {
+          parcel.shipxChecked = false;
+          parcel.status = reconcileParcelStatus(parcel.mobileStatus, undefined);
+          continue;
+        }
+        jobs.push(this.applyShipXStatus(parcel, sn));
+      }
+      if (jobs.length) await Promise.all(jobs);
     }
 
-    return out.filter((p) => statusMatchesFilter(p.status, opts?.statuses));
+    const filtered = out.filter((p) => {
+      if (opts?.activeOnly && !isActiveParcelStatus(p.status)) return false;
+      return statusMatchesFilter(p.status, opts?.statuses);
+    });
+    return opts?.summary ? filtered.map(summarizeListedParcel) : filtered;
+  }
+
+  /** Reconcile one in-progress parcel. ShipX wins; a lookup failure keeps the mobile status. */
+  private async applyShipXStatus(parcel: ListedParcel, shipmentNumber: string): Promise<void> {
+    try {
+      const tracking = await this.track(shipmentNumber);
+      parcel.shipxChecked = true;
+      parcel.shipxStatus = tracking.status;
+      parcel.status = reconcileParcelStatus(parcel.mobileStatus, tracking.status);
+    } catch (err) {
+      parcel.shipxChecked = true;
+      parcel.shipxError = err instanceof Error ? err.message : String(err);
+      parcel.status = reconcileParcelStatus(parcel.mobileStatus, undefined);
+    }
   }
 
   async getParcel(
@@ -468,6 +503,55 @@ export class InPostConsumerClient {
     }
     return JSON.parse(text) as ShipXTracking;
   }
+}
+
+const SUMMARY_PARCEL_KEYS = [
+  "shipmentNumber",
+  "shipmentType",
+  "status",
+  "senderName",
+  "phoneNumber",
+  "openCode",
+  "expiryDate",
+  "storedDate",
+  "pickupDate",
+  "returnedToSenderDate",
+  "endOfWeekCollection",
+  "isMobileCollectPossible",
+  "isObserved",
+  "mobileStatus",
+  "shipxStatus",
+  "shipxChecked",
+  "shipxError",
+] as const satisfies readonly (keyof ListedParcel)[];
+
+const SUMMARY_POINT_KEYS = [
+  "name",
+  "locationDescription",
+  "location",
+  "addressDetails",
+  "type",
+  "location247",
+] as const satisfies readonly (keyof DeliveryPointData)[];
+
+function copyDefined<T extends object>(target: T, source: T, keys: readonly (keyof T)[]): void {
+  for (const key of keys) {
+    const value = source[key];
+    if (value !== undefined) target[key] = value;
+  }
+}
+
+/** Shorter list payload: no QR code, status history, or other bulky fields. */
+function summarizeListedParcel(parcel: ListedParcel): ListedParcel {
+  const summary: ListedParcel = { recipientPhoneNumber: parcel.recipientPhoneNumber };
+  copyDefined(summary, parcel, SUMMARY_PARCEL_KEYS);
+  if (parcel.cashOnDelivery) summary.cashOnDelivery = { ...parcel.cashOnDelivery };
+  if (parcel.pickupPoint) {
+    const pickupPoint: DeliveryPointData = {};
+    copyDefined(pickupPoint, parcel.pickupPoint, SUMMARY_POINT_KEYS);
+    summary.pickupPoint = pickupPoint;
+  }
+  return summary;
 }
 
 function accountInfo(a: AccountTokens): AccountInfo {

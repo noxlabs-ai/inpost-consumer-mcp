@@ -32,6 +32,7 @@ async function main() {
     if (decodeJwt(makeJwt(60)).sub !== "+48111111111") throw new Error("jwt decode failed");
 
     let calls = 0;
+    const trackedShipments = new Set<string>();
     const client = new InPostConsumerClient({
       configStore: store,
       fetch: async (input, init) => {
@@ -53,11 +54,19 @@ async function main() {
                   openCode: "654321",
                   senderName: "ReallyReady",
                 },
+                {
+                  shipmentNumber: "520000000000000000000003",
+                  status: "DELIVERED",
+                  openCode: "000000",
+                  senderName: "AlreadyDelivered",
+                },
               ],
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
         }
+        const tracked = url.match(/\/v1\/tracking\/(\d+)/);
+        if (tracked?.[1]) trackedShipments.add(tracked[1]);
         if (url.includes("/v1/tracking/520000000000000000000001")) {
           return new Response(JSON.stringify({ tracking_number: "520000000000000000000001", status: "delivered" }), {
             status: 200,
@@ -84,19 +93,34 @@ async function main() {
     });
 
     const parcels = await client.listParcels();
-    if (parcels.length !== 2) throw new Error(`listParcels expected 2, got ${parcels.length}`);
+    if (parcels.length !== 3) throw new Error(`listParcels expected 3, got ${parcels.length}`);
     const stale = parcels.find((p) => p.shipmentNumber?.endsWith("001"));
     const ready = parcels.find((p) => p.shipmentNumber?.endsWith("002"));
+    const delivered = parcels.find((p) => p.shipmentNumber?.endsWith("003"));
     if (stale?.status !== "DELIVERED" || stale?.mobileStatus !== "READY_TO_PICKUP" || stale?.shipxStatus !== "delivered") {
       throw new Error(`ShipX reconcile failed for stale parcel: ${JSON.stringify(stale)}`);
     }
     if (ready?.status !== "READY_TO_PICKUP") {
       throw new Error(`expected READY_TO_PICKUP, got ${ready?.status}`);
     }
+    if (delivered?.status !== "DELIVERED" || delivered.shipxChecked !== false) {
+      throw new Error(`delivered parcel should skip ShipX: ${JSON.stringify(delivered)}`);
+    }
+    if (trackedShipments.has("520000000000000000000003")) {
+      throw new Error("already-delivered parcel triggered ShipX");
+    }
 
     const waiting = await client.listParcels({ statuses: ["ready_to_pickup"] });
     if (waiting.length !== 1 || waiting[0]?.shipmentNumber !== "520000000000000000000002") {
       throw new Error(`ready_to_pickup filter failed: ${JSON.stringify(waiting)}`);
+    }
+
+    const active = await client.listParcels({ activeOnly: true });
+    if (active.length !== 1 || active[0]?.shipmentNumber !== "520000000000000000000002") {
+      throw new Error(`activeOnly failed: ${JSON.stringify(active)}`);
+    }
+    if (trackedShipments.has("520000000000000000000003")) {
+      throw new Error("activeOnly tracked an already-delivered parcel");
     }
 
     const noShipx = await client.listParcels({ crossCheckShipX: false, statuses: ["READY_TO_PICKUP"] });

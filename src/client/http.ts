@@ -14,6 +14,18 @@ const DEFAULT_USER_AGENT = "InPost-Mobile/4.25.0 (1)-release (iOS 18.7; iPhone19
 export const APP_ID = "pl.inpost.inpostmobile";
 
 /**
+ * Unconditional GETs sometimes come back `304 Not Modified` with an empty body.
+ * InPost's `/v4/parcels/tracked` uses `ETag` / `If-None-Match` as a page cursor,
+ * and 304 means "nothing further" — other clients also see it on the first
+ * request, with no validator, when nothing changed or the call was rate-limited.
+ * This client does not send `If-None-Match`, `If-Modified-Since`, or
+ * `updatedAfter`, and it does not keep a response cache, so an empty 304 is
+ * not an empty parcel list. A repeat of the same GET returns the full snapshot.
+ * POST is not retried (locker open must not run twice).
+ */
+const EMPTY_NOT_MODIFIED_ATTEMPTS = 3;
+
+/**
  * Prefer Node's http/https over global fetch.
  * Undici fetch injects browser-like headers (`sec-fetch-mode`, `accept-language`,
  * `accept-encoding`) that do not match a real Android client / curl — InPost may
@@ -108,12 +120,18 @@ export class MobileHttp {
     } catch {
       // keep text
     }
+    // A 304 that still carries a body is usable. An empty one was already retried.
+    if (status === 304 && text.trim()) return parsed as T;
     if (status < 200 || status >= 300) {
-      throw new InPostConsumerApiError({
-        message: `InPost mobile API ${status}: ${typeof parsed === "object" && parsed && "message" in parsed ? String((parsed as { message: unknown }).message) : text.slice(0, 300)}`,
-        status,
-        body: parsed,
-      });
+      const detail =
+        typeof parsed === "object" && parsed && "message" in parsed
+          ? String((parsed as { message: unknown }).message)
+          : text.slice(0, 300);
+      const message =
+        status === 304
+          ? "InPost mobile API 304: not modified (empty body, no cached snapshot)"
+          : `InPost mobile API ${status}: ${detail}`;
+      throw new InPostConsumerApiError({ message, status, body: parsed });
     }
     return parsed as T;
   }
@@ -134,6 +152,25 @@ export class MobileHttp {
   }
 
   private async send(
+    url: string,
+    method: string,
+    headers: Record<string, string>,
+    body?: string,
+  ): Promise<{ status: number; text: string }> {
+    const retryEmptyNotModified = method.toUpperCase() === "GET" || method.toUpperCase() === "HEAD";
+    const attempts = retryEmptyNotModified ? EMPTY_NOT_MODIFIED_ATTEMPTS : 1;
+    let last: { status: number; text: string } = { status: 0, text: "" };
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      last = await this.dispatch(url, method, headers, body);
+      if (last.status !== 304) return last;
+      // Non-empty 304 is unusual (the spec forbids a body) but don't discard it.
+      if (last.text.trim()) return last;
+      if (!retryEmptyNotModified) return last;
+    }
+    return last;
+  }
+
+  private async dispatch(
     url: string,
     method: string,
     headers: Record<string, string>,

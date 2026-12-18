@@ -7,11 +7,16 @@ export {
 } from "./auth/types.js";
 export { ConfigStore } from "./auth/config-store.js";
 export { decodeJwt, isJwtExpired, defaultConfigPath } from "./auth/jwt.js";
-export { InPostConsumerClient, type ConsumerClientOptions } from "./client/client.js";
+export { InPostConsumerClient, type ConsumerClientOptions, type ListParcelsOptions } from "./client/client.js";
 export {
   normalizeParcelStatus,
   reconcileParcelStatus,
   statusMatchesFilter,
+  classifyParcelStatus,
+  isTerminalParcelStatus,
+  isActiveParcelStatus,
+  shouldCrossCheckParcelStatus,
+  type ParcelStatusKind,
 } from "./client/status.js";
 export type * from "./client/types.js";
 export { startLoginUi, type LoginUiSession, type LoginUiResult } from "./auth/login-ui.js";
